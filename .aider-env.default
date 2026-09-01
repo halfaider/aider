@@ -200,7 +200,6 @@ declare -a _DEFERRED_VARS=(
         "--rc-web-gui"
         "--rc-web-gui-update"
         "--rc-web-gui-no-open-browser"
-        "--use-mmap"
         "--filter-from=${RCLONE_FILTER_DAEMON}"
         "--ignore-case"
     )'
