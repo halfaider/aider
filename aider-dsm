@@ -25,8 +25,7 @@ dsm_cert_traefik(){
     fi
 
     echo "Extract certificates: ${DSM_CERT_TRAEFIK_ACME}"
-    domains=$(jq -r '.[].Certificates[]?.domain.main' "${DSM_CERT_TRAEFIK_ACME}")
-    for domain in $domains;
+    while IFS= read -r domain;
     do
         echo " Working on [${domain}]..."
         # Traefik acme.json에 저장된 도메인들의 폴더를 생성
@@ -44,16 +43,50 @@ dsm_cert_traefik(){
         cert_file_new="${cert_file}.new"
         chain_file_new="${chain_file}.new"
 
+        # 동일한 도메인이 항목이 여러 개면 만료일이 가장 늦은 항목 하나를 선택
+        echo "  Select the latest certificate of [${domain}]..."
+        best_end=0
+        best_crt=""
+        best_key=""
+        while IFS=$'\t' read -r crt key;
+        do
+            [[ -z "${crt}" || -z "${key}" ]] && continue
+            end=$(echo "${crt}" | base64 -d | openssl x509 -noout -enddate 2>/dev/null | cut -d= -f2)
+            [[ -z "${end}" ]] && continue
+            end=$(date -d "${end}" +%s)
+            if (( end > best_end )); then
+                best_end=${end}
+                best_crt=${crt}
+                best_key=${key}
+            fi
+        done < <(jq -r --arg d "${domain}" \
+            '.[].Certificates[]? | select(.domain.main==$d) | [.certificate, .key] | @tsv' \
+            "${DSM_CERT_TRAEFIK_ACME}")
+
+        if [[ -z "${best_crt}" ]]; then
+            echo "  No valid certificate found for [${domain}]. Skip."
+            continue
+        fi
+        
         # acme.json에 저장된 인증서 정보를 pem 형식으로 변환
         echo "  Generate fullchain of [${domain}]..."
-        jq -r ".[].Certificates[]? | select(.domain.main==\"${domain}\") | .certificate // empty" ${DSM_CERT_TRAEFIK_ACME} | base64 -d > ${fullchain_file_new}
+        echo "${best_crt}" | base64 -d > "${fullchain_file_new}"
         fullchain=$(<$fullchain_file_new)
         echo "  Generate private key of [${domain}]..."
-        jq -r ".[].Certificates[]? | select(.domain.main==\"${domain}\") | .key // empty" ${DSM_CERT_TRAEFIK_ACME} | base64 -d > ${key_file_new}
+        echo "${best_key}" | base64 -d > "${key_file_new}"
         echo "  Generate certificate of [${domain}]..."
-        echo "${fullchain%%-----END CERTIFICATE-----*}-----END CERTIFICATE-----" > ${cert_file_new}
+        echo "${fullchain%%-----END CERTIFICATE-----*}-----END CERTIFICATE-----" > "${cert_file_new}"
         echo "  Generate chain of [${domain}]..."
-        echo $(echo -e "${fullchain#*-----END CERTIFICATE-----}" | sed '/./,$!d') > ${chain_file_new}
+        echo "${fullchain#*-----END CERTIFICATE-----}" | sed '/./,$!d' > "${chain_file_new}"
+
+        # 인증서와 개인 키가 짝인지 검증 (어긋나면 덮어쓰지 않음)
+        cert_hash=$(openssl x509 -noout -pubkey -in "${cert_file_new}" | sha256sum)
+        key_hash=$(openssl pkey -pubout -in "${key_file_new}" | sha256sum)
+        if [[ "${cert_hash}" != "${key_hash}" ]]; then
+            echo "  Certificate and key do not match for [${domain}]. Skip."
+            rm -f "${fullchain_file_new}" "${key_file_new}" "${cert_file_new}" "${chain_file_new}"
+            continue
+        fi
 
         # 인증서의 소유자와 권한 변경
         echo "  Change owner..."
@@ -73,8 +106,7 @@ dsm_cert_traefik(){
             rm -f ${fullchain_file_new} ${key_file_new} ${cert_file_new} ${chain_file_new}
         fi
         echo ""
-    done
-
+    done < <(jq -r '.[].Certificates[]?.domain.main' "${DSM_CERT_TRAEFIK_ACME}" | sort -u)
 }
 
 dsm_cert_deploy(){
