@@ -32,7 +32,6 @@ declare DISCORD_COLOR_NORMAL=9936031
 declare DISCORD_COLOR_WARNING=12745742
 declare DISCORD_COLOR_CRITICAL=15158332
 # aider-firewall
-declare GEOIP_DIR="/home/ubuntu/geoip"
 declare GEOIP_DIR="/home/ubuntu/firewall/geoip"
 declare GEOIP_COUNTRIES="KR,US,JP" # 콤마(,)로 구분
 declare FIREWALL_GEOIP_DATA_FILE="/var/lib/aider/firewall/dbip.csv"
