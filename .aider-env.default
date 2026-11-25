@@ -31,10 +31,21 @@ declare TRAFFIC_STATE_FILE="/tmp/aider_traffic_state"
 declare DISCORD_COLOR_NORMAL=9936031
 declare DISCORD_COLOR_WARNING=12745742
 declare DISCORD_COLOR_CRITICAL=15158332
-# aider-geoip
+# aider-firewall
 declare GEOIP_DIR="/home/ubuntu/geoip"
-declare GEOIP_OUTPUT_DIR="/etc/nftables/geoip"
+declare GEOIP_DIR="/home/ubuntu/firewall/geoip"
 declare GEOIP_COUNTRIES="KR,US,JP" # 콤마(,)로 구분
+declare FIREWALL_GEOIP_DATA_FILE="/var/lib/aider/firewall/dbip.csv"
+declare ABUSEIPDB_DIR="/home/ubuntu/firewall/abuseipdb"
+declare ABUSEIPDB_URL="https://raw.githubusercontent.com/borestad/blocklist-abuseipdb/main/abuseipdb-s100-30d.ipv4"
+declare ABUSEIPDB_COUNTRY="KR" # 콤마(,)로 구분 (빈 문자열 시 전체)
+declare -i ABUSEIPDB_MIN=50
+declare FIREWALL_ABUSEIPDB_DATA_FILE="/var/lib/aider/firewall/abuseipdb.ipv4"
+declare FIREWALL_ABUSEIPDB_DATA_FILE="/home/ubuntu/firewall/abuseipdb/abuseipdb.ipv4"
+declare FIREWALL_NFTABLES_CONFIG="/etc/nftables.conf"
+declare FIREWALL_NFT_GEOIP_OUTPUT_DIR="/etc/nftables/geoip"
+declare FIREWALL_NFT_ABUSEIPDB_INCLUDE="/etc/nftables/abuseipdb/abuseipdb.nft"
+declare FIREWALL_NFT_ABUSEIPDB_SET="abuseipdb"
 # aider-plex
 declare PLEX_MEDIA_SERVER_APPLICATION_SUPPORT_DIR=
 declare PLEX_URL="https://plex:32400"
@@ -161,6 +172,8 @@ declare -a _DEFERRED_VARS=(
     )'
     'declare LOG_DIR="${HOME}/logs"'
     'declare GEOIP_DIR="${HOME}/geoip"'
+    'declare GEOIP_DIR="${HOME}/firewall/geoip"'
+    'declare ABUSEIPDB_DIR="${HOME}/firewall/abuseipdb"'
     'declare RCLONE_CONFIG="${HOME}/.config/rclone/rclone.conf"'
     'declare RCLONE_RC_HTPASSWD="${HOME}/.config/.htpasswd"'
     'declare RCLONE_FILTER_DAEMON="${HOME}/.config/rclone/rclone.filter.txt"'

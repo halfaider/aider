@@ -1,0 +1,381 @@
+#!/usr/bin/env bash
+
+geoip_update() (
+    set -euo pipefail
+
+    local tmp_dir staged url
+    staged=""
+
+    if [[ ! -f "${GEOIP_DIR}/nftables-geoip/location.csv" ]]; then
+        log E "GeoIP 국가 정보 파일을 찾을 수 없습니다: ${GEOIP_DIR}/nftables-geoip/location.csv"
+        return 1
+    fi
+
+    tmp_dir=$(mktemp -d)
+    trap '[[ -z "${staged}" ]] || rm -f -- "${staged}"; rm -rf -- "${tmp_dir}"' EXIT
+    url="https://download.db-ip.com/free/dbip-country-lite-$(date +%Y-%m).csv.gz"
+
+    if ! curl -fsS --retry 3 --max-time 180 "${url}" -o "${tmp_dir}/dbip.csv.gz"; then
+        log E "GeoIP 데이터 다운로드에 실패했습니다."
+        return 1
+    fi
+    if ! gzip -dc "${tmp_dir}/dbip.csv.gz" > "${tmp_dir}/dbip.csv"; then
+        log E "GeoIP 데이터 압축 해제에 실패했습니다."
+        return 1
+    fi
+
+    mkdir -p -- "${GEOIP_DIR}"
+    staged=$(mktemp "${GEOIP_DIR}/.dbip.csv.XXXXXX")
+    install -m 0644 "${tmp_dir}/dbip.csv" "${staged}"
+    mv -f -- "${staged}" "${GEOIP_DIR}/dbip.csv"
+    staged=""
+    log I "GeoIP 원본 데이터를 갱신했습니다 (${GEOIP_DIR}/dbip.csv). 방화벽 적용은 별도 단계입니다."
+)
+
+abuseipdb_update() (
+    set -euo pipefail
+
+    local raw ips_file staged count tmp_dir country
+    staged=""
+
+    if [[ ! "${ABUSEIPDB_MIN}" =~ ^[0-9]+$ ]]; then
+        log E "ABUSEIPDB_MIN은 0 이상의 정수여야 합니다."
+        return 1
+    fi
+    if [[ -n "${ABUSEIPDB_COUNTRY}" && ! "${ABUSEIPDB_COUNTRY}" =~ ^[A-Z]{2}(,[A-Z]{2})*$ ]]; then
+        log E "ABUSEIPDB_COUNTRY는 빈 문자열 또는 콤마(,)로 구분된 두 글자 대문자 국가 코드여야 합니다."
+        return 1
+    fi
+
+    tmp_dir=$(mktemp -d)
+    trap '[[ -z "${staged}" ]] || rm -f -- "${staged}"; rm -rf -- "${tmp_dir}"' EXIT
+    raw="${tmp_dir}/raw"
+    ips_file="${tmp_dir}/ips"
+
+    if ! curl -fsS --retry 3 --max-time 180 "${ABUSEIPDB_URL}" -o "${raw}"; then
+        log E "AbuseIPDB 차단 목록 다운로드에 실패했습니다."
+        return 1
+    fi
+
+    country="${ABUSEIPDB_COUNTRY}"
+    awk -v cc="${country}" \
+        'BEGIN {
+            if (cc != "") {
+                n = split(cc, arr, ",")
+                for (i = 1; i <= n; i++) allowed[arr[i]] = 1
+            }
+        }
+        $2=="#" && (cc=="" || ($3 in allowed)) && $1 ~ /^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$/ {print $1}' "${raw}" \
+        | sort -u > "${ips_file}"
+    count=$(wc -l < "${ips_file}")
+    if (( count == 0 || count < ABUSEIPDB_MIN )); then
+        log E "AbuseIPDB 항목 수가 유효하지 않습니다 (${count}/${ABUSEIPDB_MIN})."
+        return 1
+    fi
+
+    mkdir -p -- "$(dirname -- "${FIREWALL_ABUSEIPDB_DATA_FILE}")"
+    staged=$(mktemp "$(dirname -- "${FIREWALL_ABUSEIPDB_DATA_FILE}")/.$(basename -- "${FIREWALL_ABUSEIPDB_DATA_FILE}").XXXXXX")
+    install -m 0644 "${ips_file}" "${staged}"
+    mv -f -- "${staged}" "${FIREWALL_ABUSEIPDB_DATA_FILE}"
+    staged=""
+    log I "AbuseIPDB 목록을 갱신했습니다 (${count}개 -> ${FIREWALL_ABUSEIPDB_DATA_FILE})."
+)
+
+firewall_apply_nft() (
+    set -euo pipefail
+
+    local target="${1:-all}"
+    local do_geoip=0 do_abuseipdb=0
+    local tmp_dir include staged ips count generated_geoip_dir
+    local backup_dir f had_abuseipdb_backup=0
+    local -a opts=() geoip_backups=()
+
+    case "${target}" in
+        all)
+            do_geoip=1
+            do_abuseipdb=1
+            ;;
+        geoip)
+            do_geoip=1
+            ;;
+        abuseipdb)
+            do_abuseipdb=1
+            ;;
+        *)
+            log E "사용법: ${NAME} firewall apply nft [geoip|abuseipdb]"
+            return 2
+            ;;
+    esac
+
+    staged=""
+    tmp_dir=$(mktemp -d)
+    trap '[[ -z "${staged}" ]] || rm -f -- "${staged}"; rm -rf -- "${tmp_dir}"' EXIT
+    include="${tmp_dir}/abuseipdb.nft"
+    generated_geoip_dir="${tmp_dir}/geoip"
+    backup_dir="${tmp_dir}/backup"
+    mkdir -p -- "${backup_dir}/geoip"
+
+    if (( do_abuseipdb )); then
+        if [[ ! -s "${FIREWALL_ABUSEIPDB_DATA_FILE}" ]]; then
+            log E "AbuseIPDB 데이터를 찾을 수 없습니다. 먼저 firewall update abuseipdb를 실행하세요."
+            return 1
+        fi
+        if [[ ! "${FIREWALL_NFT_ABUSEIPDB_SET}" =~ ^[A-Za-z_][A-Za-z0-9_]*$ ]]; then
+            log E "FIREWALL_NFT_ABUSEIPDB_SET 값이 올바른 nftables 식별자가 아닙니다."
+            return 1
+        fi
+
+        ips=$(paste -sd, "${FIREWALL_ABUSEIPDB_DATA_FILE}")
+        count=$(wc -l < "${FIREWALL_ABUSEIPDB_DATA_FILE}")
+        if (( count < ABUSEIPDB_MIN )); then
+            log E "AbuseIPDB 데이터가 최소 항목 수보다 적습니다 (${count}/${ABUSEIPDB_MIN})."
+            return 1
+        fi
+
+        cat > "${include}" <<EOF
+set ${FIREWALL_NFT_ABUSEIPDB_SET} {
+        type ipv4_addr
+        flags interval
+        auto-merge
+        elements = { ${ips} }
+}
+EOF
+        if ! { printf 'table inet abuse_check {\n'; cat "${include}"; printf '}\n'; } | nft -c -f -; then
+            log E "생성된 AbuseIPDB nft 파일의 문법 검사에 실패했습니다."
+            return 1
+        fi
+    fi
+
+    if (( do_geoip )); then
+        if [[ ! -s "${GEOIP_DIR}/dbip.csv" || ! -f "${GEOIP_DIR}/nftables-geoip/location.csv" ]]; then
+            log E "GeoIP 원본 데이터를 찾을 수 없습니다. 먼저 firewall update geoip를 실행하세요."
+            return 1
+        fi
+
+        mkdir -p -- "${generated_geoip_dir}"
+        if [[ -n "${GEOIP_COUNTRIES}" ]]; then
+            opts+=(-c "${GEOIP_COUNTRIES}")
+        fi
+        if ! (
+            cd "${GEOIP_DIR}/nftables-geoip"
+            python3 "${GEOIP_DIR}/nftables-geoip/nft_geoip.py" \
+                --file-address "${GEOIP_DIR}/dbip.csv" \
+                --output-dir "${generated_geoip_dir}" \
+                "${opts[@]}"
+        ); then
+            log E "GeoIP 데이터를 nftables 형식으로 변환하지 못했습니다."
+            return 1
+        fi
+
+        if [[ ! -f "${generated_geoip_dir}/geoip-ipv4.nft" || ! -f "${generated_geoip_dir}/geoip-ipv6.nft" ]]; then
+            log E "GeoIP nftables 출력 파일이 생성되지 않았습니다."
+            return 1
+        fi
+    fi
+
+    if (( do_abuseipdb )); then
+        if [[ -f "${FIREWALL_NFT_ABUSEIPDB_INCLUDE}" ]]; then
+            cp -a -- "${FIREWALL_NFT_ABUSEIPDB_INCLUDE}" "${backup_dir}/abuseipdb.bak"
+            had_abuseipdb_backup=1
+        fi
+        mkdir -p -- "$(dirname -- "${FIREWALL_NFT_ABUSEIPDB_INCLUDE}")"
+        staged=$(mktemp "$(dirname -- "${FIREWALL_NFT_ABUSEIPDB_INCLUDE}")/.$(basename -- "${FIREWALL_NFT_ABUSEIPDB_INCLUDE}").XXXXXX")
+        install -m 0644 "${include}" "${staged}"
+        mv -f -- "${staged}" "${FIREWALL_NFT_ABUSEIPDB_INCLUDE}"
+        staged=""
+    fi
+
+    if (( do_geoip )); then
+        if [[ -d "${FIREWALL_NFT_GEOIP_OUTPUT_DIR}" ]]; then
+            for f in "${FIREWALL_NFT_GEOIP_OUTPUT_DIR}"/*.nft; do
+                [[ -e "${f}" ]] || continue
+                cp -a -- "${f}" "${backup_dir}/geoip/"
+                geoip_backups+=("$(basename -- "${f}")")
+            done
+        fi
+        mkdir -p -- "${FIREWALL_NFT_GEOIP_OUTPUT_DIR}"
+        for f in "${generated_geoip_dir}"/*.nft; do
+            staged=$(mktemp "${FIREWALL_NFT_GEOIP_OUTPUT_DIR}/.$(basename -- "${f}").XXXXXX")
+            install -m 0644 "${f}" "${staged}"
+            mv -f -- "${staged}" "${FIREWALL_NFT_GEOIP_OUTPUT_DIR}/$(basename -- "${f}")"
+            staged=""
+        done
+    fi
+
+    if ! nft -c -f "${FIREWALL_NFTABLES_CONFIG}" || ! nft -f "${FIREWALL_NFTABLES_CONFIG}"; then
+        log E "nftables 설정 검증 또는 적용에 실패했습니다. 이전 설정으로 복원합니다."
+        if (( do_abuseipdb )); then
+            if (( had_abuseipdb_backup )); then
+                cp -a -- "${backup_dir}/abuseipdb.bak" "${FIREWALL_NFT_ABUSEIPDB_INCLUDE}"
+            else
+                rm -f -- "${FIREWALL_NFT_ABUSEIPDB_INCLUDE}"
+            fi
+        fi
+        if (( do_geoip )); then
+            for f in "${geoip_backups[@]}"; do
+                cp -a -- "${backup_dir}/geoip/${f}" "${FIREWALL_NFT_GEOIP_OUTPUT_DIR}/${f}"
+            done
+        fi
+        return 1
+    fi
+    log I "nftables 방화벽 설정을 적용했습니다 (${target})."
+)
+
+firewall_apply(){
+    case "${1:-}" in
+        nft)
+            shift
+            firewall_apply_nft "${@}"
+            ;;
+        *)
+            log E "지원하지 않는 방화벽 도구입니다: ${1:-없음}"
+            return 2
+            ;;
+    esac
+}
+
+firewall_watch_nft() (
+    set -u
+
+    local target="all" filter="" c_inp="" c_fwd="" c_end=""
+    local -a pids=()
+
+    watch_usage() {
+        cat <<EOF
+사용법: ${NAME} firewall watch nft [대상] [tcpdump 필터...]
+
+대상:
+  1 | inp | input      input 체인 nflog (group 1)
+  2 | fwd | forward    forward 체인 nflog (group 2)
+  all | both           둘 다 (기본값, 생략 가능)
+
+예시:
+  sudo ${NAME} firewall watch nft
+  sudo ${NAME} firewall watch nft 2
+  sudo ${NAME} firewall watch nft fwd "tcp dst port 443"
+  NO_COLOR=1 sudo ${NAME} firewall watch nft
+EOF
+        return "${1:-0}"
+    }
+
+    case "${1:-}" in
+        -h|--help)     watch_usage 0; return 0 ;;
+        1|inp|input)   target="1"; shift ;;
+        2|fwd|forward) target="2"; shift ;;
+        all|both)      target="all"; shift ;;
+    esac
+
+    if ! command -v tcpdump > /dev/null 2>&1; then
+        log E "tcpdump 명령을 찾을 수 없습니다."
+        return 1
+    fi
+
+    filter="$*"
+
+    if [[ -t 1 && -z "${NO_COLOR:-}" ]]; then
+        c_inp=$'\033[33m'
+        c_fwd=$'\033[36m'
+        c_end=$'\033[0m'
+    fi
+
+    cleanup() {
+        trap - INT TERM EXIT
+        local pid
+        for pid in "${pids[@]}"; do
+            pkill -P "${pid}" 2>/dev/null || true
+            kill "${pid}" 2>/dev/null || true
+        done
+    }
+    trap cleanup INT TERM EXIT
+
+    watch_group() {
+        local group=$1 label=$2 color=$3
+        tcpdump -i "nflog:${group}" -nn -l -v -tttt ${filter:+"$filter"} 2>&1 \
+            | sed -u "s/^/${color}[${label}]${c_end} /"
+    }
+
+    if [[ "${target}" == "1" || "${target}" == "all" ]]; then
+        watch_group 1 "INP" "${c_inp}" &
+        pids+=($!)
+    fi
+    if [[ "${target}" == "2" || "${target}" == "all" ]]; then
+        watch_group 2 "FWD" "${c_fwd}" &
+        pids+=($!)
+    fi
+
+    wait
+)
+
+firewall_watch(){
+    case "${1:-}" in
+        nft)
+            shift
+            firewall_watch_nft "${@}"
+            ;;
+        *)
+            log E "지원하지 않는 방화벽 도구입니다: ${1:-없음}"
+            return 2
+            ;;
+    esac
+}
+
+firewall_manager(){
+    case "${1:-}" in
+        update)
+            shift
+            case "${1:-}" in
+                "")
+                    if [[ "$#" -ne 0 ]]; then
+                        log E "사용법: ${NAME} firewall update [geoip|abuseipdb]"
+                        return 2
+                    fi
+                    local rc=0
+                    geoip_update || rc=1
+                    abuseipdb_update || rc=1
+                    return "${rc}"
+                    ;;
+                geoip)
+                    if [[ "$#" -ne 1 ]]; then
+                        log E "사용법: ${NAME} firewall update geoip"
+                        return 2
+                    fi
+                    geoip_update
+                    ;;
+                abuseipdb)
+                    if [[ "$#" -ne 1 ]]; then
+                        log E "사용법: ${NAME} firewall update abuseipdb"
+                        return 2
+                    fi
+                    abuseipdb_update
+                    ;;
+                *)
+                    log E "사용법: ${NAME} firewall update [geoip|abuseipdb]"
+                    return 2
+                    ;;
+            esac
+            ;;
+        apply)
+            shift
+            if [[ "$#" -lt 1 || "$#" -gt 2 ]]; then
+                log E "사용법: ${NAME} firewall apply nft [geoip|abuseipdb]"
+                return 2
+            fi
+            firewall_apply "${@}"
+            ;;
+        watch)
+            shift
+            if [[ "$#" -lt 1 ]]; then
+                log E "사용법: ${NAME} firewall watch nft [1|inp|2|fwd|all] [tcpdump 필터...]"
+                return 2
+            fi
+            firewall_watch "${@}"
+            ;;
+        *)
+            log E "사용법:
+${NAME} firewall update [geoip|abuseipdb]
+${NAME} firewall apply nft [geoip|abuseipdb]
+${NAME} firewall watch nft [1|inp|2|fwd|all] [tcpdump 필터...]"
+            return 2
+            ;;
+    esac
+}

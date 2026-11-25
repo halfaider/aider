@@ -26,6 +26,7 @@ shopt -s extglob
 declare -r NAME=$(basename -- "${0}")
 declare -r EXE_DIR=$(dirname -- "${0}")
 declare COMMAND_START_TIME=""
+declare COMMAND_STATUS=0
 
 ## Import
 source "${EXE_DIR}/.aider-env.default"
@@ -67,7 +68,7 @@ stop_post(){
 check_root(){
     if [[ "${EUID}" -eq 0 ]]; then
         "${@}"
-        return 0
+        return $?
     else
         msg="root 권한으로 실행해 주세요."
         log E "${msg}"
@@ -115,17 +116,19 @@ case "${1}" in
         shift 1
         discord_send "${@}"
         ;;
-    init|geoip|rclone|tailog|plex|dsm|move|docker|traffic)
+    init|firewall|rclone|tailog|plex|dsm|move|docker|traffic)
         mod=${1}
         shift 1
         source ${EXE_DIR}/aider-${mod}
-        check_root ${mod}_manager ${@}
+        check_root ${mod}_manager ${@} || COMMAND_STATUS=$?
         ;;
     *) log E "사용법 :
 init
 discord [-n \"{name}\"] \"{message}\"
 traffic
-geoip update | mods
+firewall update [geoip|abuseipdb]
+firewall apply nft [geoip|abuseipdb]
+         watch nft [1|inp|2|fwd|all] [tcpdump 필터...]
 rlcone metadata {remote:}
        refresh {remote:} \"{/folder/to/be/refresh\A|/folder/to/be/refresh\B}\"
        refresh-all
@@ -153,3 +156,4 @@ plex scan \"{/folder/to/be/scanned}\"
 esac
 stop_post "${args}"
 shopt -u extglob
+exit "${COMMAND_STATUS}"
