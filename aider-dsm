@@ -382,5 +382,12 @@ dsm_manager(){
 
             esac
             ;;
+        tailscale)
+            shift 1
+            tailscale update --yes
+            /var/packages/Tailscale/target/bin/tailscale configure-host
+            synosystemctl restart pkgctl-Tailscale.service
+            ;;
+
     esac
 }
